@@ -96,8 +96,10 @@ async def upload_file(
         )
 
         try:
+            print('in loader')
             data_loader.load_file(file_path, name)
-        except Exception:
+        except Exception as e:
+            print(f"Error loading file: {e}")
             pass
 
         return FileUploadResponse(

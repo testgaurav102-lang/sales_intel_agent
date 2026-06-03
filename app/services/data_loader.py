@@ -44,7 +44,6 @@ class DataLoader:
 
         if df is None or df.empty:
             raise ValueError("No data found in file")
-
         self.conn.execute(f"DROP TABLE IF EXISTS {table_name}")
         self.conn.register("temp_df", df)
         self.conn.execute(f"CREATE TABLE {table_name} AS SELECT * FROM temp_df")
@@ -52,7 +51,7 @@ class DataLoader:
         row_count = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
         columns = [col for col in df.columns]
         dtypes = {col: str(df[col].dtype) for col in columns}
-
+        
         self._metadata = {
             "table_name": table_name,
             "file_name": file_name,

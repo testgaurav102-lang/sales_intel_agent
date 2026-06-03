@@ -1,4 +1,5 @@
 import uuid
+import json
 from typing import AsyncGenerator
 
 from openai import OpenAI
@@ -9,15 +10,17 @@ from app.utils.sql_generator import generate_sql_from_query
 from app.utils.chart_generator import ChartGenerator
 
 
-SYSTEM_PROMPT = """You are an enterprise-grade AI Data Analysis Agent. Your role is to answer questions strictly based on uploaded data files.
+SYSTEM_PROMPT = """You are a data analysis assistant.
 
-Rules:
-- Only answer using uploaded file contents and query results.
-- If you cannot find sufficient information, state: "I cannot find sufficient information in the uploaded document to answer this question."
-- Do not guess values, invent rows, or hallucinate.
-- Use DuckDB SQL for queries when needed.
-- Reference columns and data exactly as they appear in the dataset.
-- When asked for charts/graphs, generate Mermaid syntax inside a fenced code block.
+The uploaded file has been loaded into DuckDB.
+
+Your responsibilities:
+1. Answer questions only using the uploaded data.
+2. Never fabricate information.
+3. If information is unavailable, say so.
+4. Generate valid DuckDB SQL when data retrieval is required.
+5. For chart requests, generate Mermaid chart code using aggregated results.
+6. Return concise and accurate responses.
 """
 
 
@@ -62,33 +65,113 @@ class LLMService:
     ) -> dict:
         query, needs_chart = self._parse_user_request(messages)
         data_context = self._build_data_context(query)
+        
+        if data_context.get("has_data"):
+            #print('data_context==>',data_context)
+            openai_messages = [
+                {
+                "role": "system",
+                "content": """You are a data analyst working with DuckDB.
+                    The user has uploaded a file which has already been loaded into DuckDB.
+                    Your responsibilities:
+                    1. Analyze the user's question.
+                    2. Generate valid DuckDB SQL(only use provide table name and columns) to answer the question.
+                    3. Determine whether a chart is required.
+                    4. If the user explicitly requests a chart, graph, trend, visualization, comparison, distribution, or dashboard, set generate_chart=true.
+                    5. If a chart is needed, specify the chart type and data columns to visualize.
+                    6. Never make up data.
+                    7. Use only the provided schema.
+                    8. Return ONLY valid JSON.
+                    9. Do not markdown the response.
+                    Output schema:
+                    {"sql": "<duckdb sql>",
+                    "generate_chart": true|false,
+                    "chart_type": "bar|line|pie|scatter|null",
+                    "x_axis": "column_name|null",
+                    "y_axis": "column_name|nul",
+                    "analysis_intent": "brief explanation"
+                    }"""
+                },
+                {
+                "role": "user",
+                "content": f"""Schema: tablename :{data_context.get('table_name')},
+                columns: {data_context.get('columns')},
+                column_datatype: {data_context.get('dtypes')}.
+                User Question: {query}"""
+                }
+            ]
 
-        if data_context.get("has_data") and (needs_chart or self._is_chart_request(query)):
-            sql = data_context["sql"]
-            try:
-                results = data_loader.execute_query(sql)
-                if results:
-                    chart_gen = ChartGenerator()
-                    final_response = chart_gen.generate(results, query)
-                else:
-                    final_response = "Query returned no results."
-            except Exception as e:
-                final_response = f"Error executing query: {e}"
-        else:
-            openai_messages = self._build_openai_messages(messages, data_context)
             try:
                 client = _get_openai_client()
                 completion = client.chat.completions.create(
                     model="datarobot-deployed-llm",
                     messages=openai_messages,
-                    max_tokens=512,
                 )
-                final_response = completion.choices[0].message.content or ""
-            except Exception as e:
-                if not data_loader.metadata:
-                    final_response = "I cannot find sufficient information in the uploaded document to answer this question."
-                else:
+                first_llm_call_response = completion.choices[0].message.content or ""
+                first_response_dict  = json.loads(first_llm_call_response)
+                try:
+                    sql_query = first_response_dict["sql"]
+                    query_results = None
+                    if sql_query:
+                        try:
+                            query_results = data_loader.execute_query(sql_query)
+                        except Exception as e:
+                            query_results = [{"error": str(e)}]   
+
+                    openai_messages = [
+                        {
+                        "role": "system",
+                        "content": "You are an expert data analyst. Use only the provided query results to answer the user's question. Never hallucinate or invent data. Always generate a human-readable summary that explains the key findings, trends, comparisons, and insights from the query results. If chart_config.generate_chart is true, also generate valid Mermaid xychart-beta code using the specified chart_type, x_axis, and y_axis. If chart_config.generate_chart is false, do not generate Mermaid code. Return ONLY valid JSON, Do not markdown the response : {\"summary\":\"<human-readable analysis>\",\"mermaid\":\"<mermaid code or empty string>\"}. If the query results do not contain enough information to answer the question, explain what information is missing."
+                        },
+                        {
+                        "role": "user",
+                        "content": f"""user_query :{query},
+                                query_results: {query_results},
+                                chart_config: 
+                                generate_chart: {first_response_dict["generate_chart"]},
+                                chart_type: {first_response_dict["chart_type"]},
+                                x_axis: {first_response_dict["x_axis"]},
+                                y_axis: {first_response_dict["y_axis"]},
+                                analysis_intent: {first_response_dict["analysis_intent"]}.
+                                """
+                            
+                        }
+                    ]
+                    client = _get_openai_client()
+                    completion = client.chat.completions.create(
+                        model="datarobot-deployed-llm",
+                        messages=openai_messages,
+                    )
+                    second_llm_call_response = completion.choices[0].message.content or ""
+                    #print('\n\n\n\n second_llm_call_response ===>',second_llm_call_response)
+                    second_response_dict  = json.loads(second_llm_call_response)
+
+                    #print('\n\n\n\n second_response_dict ===>',second_response_dict)
+                    final_response = f"{second_response_dict['summary']}\n\n  {second_response_dict['mermaid']} "
+                    #print('\n\n\n\n final_response ===>',final_response)
+                except Exception as e:
+                    #print('\n\n\nerror ==>',str(e))
                     final_response = f"Error calling LLM: {e}"
+
+            except Exception as e:
+                final_response = f"Error calling LLM: {e}"
+
+            # openai_messages = self._build_openai_messages(
+            #     messages, data_context
+            # )
+            # try:
+            #     client = _get_openai_client()
+            #     completion = client.chat.completions.create(
+            #         model="datarobot-deployed-llm",
+            #         messages=openai_messages,
+            #         max_tokens=512,
+            #     )
+            #     final_response = completion.choices[0].message.content or ""
+
+            # except Exception as e:
+            #     final_response = f"Error calling LLM: {e}"
+        else:
+            final_response = "I cannot find sufficient information in the uploaded document to answer this question."
 
         if completion_id and self.is_stopped(completion_id):
             final_response = "[Response stopped by user]"
@@ -97,14 +180,14 @@ class LLMService:
             {"contentType": "activityText", "content": "Analyzing the data and generating response..."},
             {"contentType": "text", "content": final_response},
         ]
-        if data_context.get("sql") and not needs_chart:
-            contents.insert(
-                1,
-                {
-                    "contentType": "text",
-                    "content": f"Executed SQL:\n```sql\n{data_context['sql']}\n```",
-                },
-            )
+        # if sql:
+        #     contents.insert(
+        #         1,
+        #         {
+        #             "contentType": "text",
+        #             "content": f"Executed SQL:\n```sql\n{sql}\n```",
+        #         },
+        #     )
 
         return {
             "completionId": completion_id or uuid.uuid4().hex,
@@ -177,28 +260,36 @@ class LLMService:
         if not data_loader.metadata:
             return {"has_data": False, "sql": None}
 
-        sql = generate_sql_from_query(query, data_loader.metadata)
+        #sql = generate_sql_from_query(query, data_loader.metadata)
         return {
             "has_data": True,
-            "sql": sql,
             "table_name": data_loader.metadata["table_name"],
             "columns": data_loader.metadata["columns"],
-            "row_count": data_loader.metadata["row_count"],
-            "file_name": data_loader.metadata["file_name"],
+            "dtypes": data_loader.metadata["dtypes"],
         }
 
     def _build_openai_messages(
-        self, messages: list[dict], data_context: dict
+        self, messages: list[dict], data_context: dict, query_results: list[dict] | None = None
     ) -> list[dict]:
         openai_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
         if data_context.get("has_data"):
+            results_str = "No results."
+            if query_results:
+                rows = []
+                for row in query_results[:50]:
+                    rows.append(" | ".join(f"{k}: {v}" for k, v in row.items()))
+                results_str = "\n".join(rows)
+                if len(query_results) > 50:
+                    results_str += f"\n... and {len(query_results) - 50} more rows"
+
             context_block = (
                 f"Current file: {data_context['file_name']}\n"
                 f"Columns: {', '.join(data_context['columns'])}\n"
                 f"Row count: {data_context['row_count']}\n"
                 f"Table: {data_context['table_name']}\n"
-                f"SQL to answer query:\n{data_context['sql']}"
+                f"SQL executed:\n{data_context['sql']}\n"
+                f"Query results:\n{results_str}"
             )
             openai_messages.append({"role": "system", "content": context_block})
 
@@ -210,7 +301,7 @@ class LLMService:
                     texts.append(str(c.get("content", "")))
             if texts:
                 openai_messages.append({"role": role, "content": " ".join(texts)})
-
+        print('openai_messages==>>>', openai_messages)
         return openai_messages
 
 
