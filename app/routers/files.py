@@ -38,7 +38,6 @@ async def upload_file(
     fileName: Optional[str] = Form(None),
     mimeType: Optional[str] = Form(None),
     extension: Optional[str] = Form(None),
-    authorization: str = Depends(verify_auth),
 ):
     content = await file.read()
 
@@ -72,7 +71,6 @@ async def upload_file(
                 error_message=f"Unsupported file type: '{ext or 'unknown'}'",
             ).model_dump(),
         )
-    print(len(content))
     if len(content) > settings.max_file_size_mb * 1024 * 1024:
         raise HTTPException(
             status_code=413,
@@ -84,7 +82,7 @@ async def upload_file(
 
     os.makedirs(settings.upload_dir, exist_ok=True)
     file_path = os.path.join(settings.upload_dir, f"{uuid.uuid4().hex}_{name}")
-
+    print(file_path)
     try:
         with open(file_path, "wb") as f:
             f.write(content)
@@ -123,7 +121,6 @@ async def upload_file(
 @router.get("/files/{file_id}/url", response_model=FileUrlResponse)
 async def get_file_url(
     file_id: str,
-    authorization: str = Depends(verify_auth),
 ):
     result = file_storage.generate_url(file_id)
     print(result)
@@ -141,7 +138,6 @@ async def get_file_url(
 @router.delete("/files", response_model=FileDeleteResponse)
 async def delete_files(
     fileIds: str = Query(..., description="Comma-separated file IDs"),
-    authorization: str = Depends(verify_auth),
 ):
     ids = [fid.strip() for fid in fileIds.split(",") if fid.strip()]
     results = file_storage.delete_many(ids)

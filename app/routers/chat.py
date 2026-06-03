@@ -26,7 +26,6 @@ def verify_auth(authorization: Optional[str] = Header(None)):
 @router.post("/chat/completions", response_model=ChatCompletionResponse)
 async def chat_completions(
     request: ChatCompletionRequest,
-    authorization: str = Depends(verify_auth),
 ):
     completion_id = uuid.uuid4().hex
     llm_service.register_completion(completion_id)
@@ -47,7 +46,6 @@ async def chat_completions(
 @router.post("/chat/completions/{completion_id}/stop", response_model=StopResponse)
 async def stop_completion(
     completion_id: str,
-    authorization: str = Depends(verify_auth),
 ):
     result = llm_service.stop_completion(completion_id)
     if not result["found"]:

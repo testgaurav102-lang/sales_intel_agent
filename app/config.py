@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     app_name: str = "Sales Intel Agent"
     debug: bool = False
-    base_url: str = "api/v1"
+    base_url: str = ""
 
     upload_dir: str = "uploads"
     max_file_size_mb: int = 5
@@ -20,8 +20,8 @@ class Settings(BaseSettings):
         }
     ]
 
-    datarobot_api_token: str = ""
-    chat_api_url: str = ""
+    datarobot_api_token: str = "NmExOTA5M2FkMjBiMzg3NTBmNWQzZTkwOmhCdnFFb1NxVFFEbmMzTW5yMHpmUDFrRHRoQm82aUR0WXM0ZVlTbGlIMXc9"
+    chat_api_url: str = "https://app.datarobot.com/api/v2/deployments/6a191e31960fa11f0555c14c/"
 
     class Config:
         env_file = ".env"
