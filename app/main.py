@@ -36,3 +36,10 @@ app.include_router(files_router.router, tags=["Files"])
 @app.get("/health")
 async def health():
     return {"status": "ok", "app": settings.app_name}
+
+@app.get("/")
+def root():
+    return {
+        "status": "healthy",
+        "message": "Application is running"
+    }
