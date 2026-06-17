@@ -1,9 +1,8 @@
 import uuid
 from typing import Optional
 
-from typing import Optional
-
 from fastapi import APIRouter, HTTPException, Header, Depends
+from fastapi.responses import StreamingResponse
 
 from app.models.chat import (
     ChatCompletionRequest,
@@ -23,24 +22,21 @@ def verify_auth(authorization: Optional[str] = Header(None)):
     return authorization
 
 
-@router.post("/chat/completions", response_model=ChatCompletionResponse)
+@router.post("/chat/completions")
 async def chat_completions(
     request: ChatCompletionRequest,
 ):
     completion_id = uuid.uuid4().hex
     llm_service.register_completion(completion_id)
 
-    response = await llm_service.generate_response(
-        messages=request.model_dump().get("messages", []),
-        completion_id=completion_id,
-    )
+    async def stream_response():
+        async for chunk in llm_service.generate_streaming(
+            messages=request.model_dump().get("messages", []),
+            completion_id=completion_id,
+        ):
+            yield chunk
 
-    return ChatCompletionResponse(
-        completionId=response["completionId"],
-        contents=[ContentItem(**c) for c in response["contents"]],
-        inputTokens=response["inputTokens"],
-        outputTokens=response["outputTokens"],
-    )
+    return StreamingResponse(stream_response(), media_type="text/event-stream")
 
 
 @router.post("/chat/completions/{completion_id}/stop", response_model=StopResponse)

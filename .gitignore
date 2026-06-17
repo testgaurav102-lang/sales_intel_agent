@@ -9,3 +9,7 @@ uploads/*
 !uploads/.gitkeep
 *.db
 .DS_Store
+*.tar
+*.tar.gz
+*.tgz
+*.tar
