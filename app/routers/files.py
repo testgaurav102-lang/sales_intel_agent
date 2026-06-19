@@ -82,22 +82,8 @@ async def upload_file(
         )
 
     file_id = str(uuid.uuid4())
-    # os.makedirs(settings.upload_dir, exist_ok=True)
-    # file_path = os.path.join(settings.upload_dir, f"{file_id}_{name}")
-    # with open(file_path, "wb") as f:
-    #         f.write(content)
 
-    # record = file_storage.store(
-    #     file_id = file_id,
-    #     file_name=name,
-    #     size_in_bytes=len(content),
-    #     mime_type=mime,
-    #     extension=ext,
-    #     file_path=file_path,
-    # )
     try:
-        
-
         # upload file to S3
         base_dir = Path("/tmp") / file_id
         original_dir = base_dir / "original"
@@ -109,19 +95,11 @@ async def upload_file(
         with open(original_file_path, "wb") as f:
             f.write(content)
        
-        # s3_client.upload_file(
-        #     str(original_file_path),
-        #     BUCKET,
-        #     s3_key
-        # )
-
-        # response = s3_client.head_object(
-        #     Bucket=BUCKET,
-        #     Key=s3_key
-        # )
-        #print("S3 object exists:", response["ResponseMetadata"]["HTTPStatusCode"])
-        #file_url = f"https://{BUCKET}.s3.ap-south-1.amazonaws.com/{s3_key}"
-        #print("File URL:", file_url)
+        s3_client.upload_file(
+            str(original_file_path),
+            BUCKET,
+            s3_key
+        )
 
         try:
             data_loader.load_file(original_file_path, name)

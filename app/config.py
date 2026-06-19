@@ -10,10 +10,10 @@ class Settings(BaseSettings):
     max_file_upload_count: int = 1
     file_url_expiry_seconds: int = 3600
 
-    default_model: str = "gpt-5"
+    default_model: str = "gpt-5 mini"
     supported_models: list[dict] = [
         {
-            "modelName": "gpt-5",
+            "modelName": "gpt-5 mini",
             "modes": ["quick_search"],
             "defaultMode": "quick_search",
         }

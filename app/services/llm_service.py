@@ -10,8 +10,8 @@ from app.config import settings
 from app.services.data_loader import data_loader
 from app.utils.sql_generator import generate_sql_from_query
 from app.utils.chart_generator import ChartGenerator
-from app.services.file_storage import file_storage, create_pdf_from_llm_response, get_llm_response_report
-#from app.services.aws_service import s3_client, BUCKET
+from app.services.file_storage import file_storage, create_pdf_report
+from app.services.aws_service import s3_client, BUCKET
 
 
 SYSTEM_PROMPT = """You are a data analysis assistant.
@@ -34,6 +34,19 @@ def _get_openai_client() -> OpenAI:
         api_key=settings.datarobot_api_token,
         _strict_response_validation=False,
     )
+
+
+def _partial_marker_suffix(text: str, marker: str) -> str:
+    """Return the longest suffix of *text* that is a prefix of *marker*.
+
+    Used to detect markers (e.g. ```suggestions) that are split across
+    two consecutive stream chunks so we can hold back the partial bytes
+    and re-examine them with the next chunk.
+    """
+    for length in range(min(len(marker) - 1, len(text)), 0, -1):
+        if text.endswith(marker[:length]):
+            return text[-length:]
+    return ""
 
 
 class LLMService:
@@ -71,7 +84,6 @@ class LLMService:
         data_context = self._build_data_context(query)
         
         if data_context.get("has_data"):
-            #print('data_context==>',data_context)
             openai_messages = [
                 {
                 "role": "system",
@@ -90,7 +102,7 @@ class LLMService:
                     Output schema:
                     {"sql": "<duckdb sql>",
                     "generate_chart": true|false,
-                    "chart_type": "bar|line|pie|scatter|null",
+                    "chart_type": "bar|line|pie|null",
                     "x_axis": "column_name|null",
                     "y_axis": "column_name|nul",
                     "analysis_intent": "brief explanation"
@@ -148,14 +160,11 @@ class LLMService:
                     )
                     
                     second_llm_call_response = completion.choices[0].message.content or ""
-                    #print('\n\n\n\n second_llm_call_response ===>',second_llm_call_response)
                     second_response_dict  = json.loads(second_llm_call_response)
 
-                    #print('\n\n\n\n second_response_dict ===>',second_response_dict)
                     final_response = f"{second_response_dict['summary']}\n\n  {second_response_dict['mermaid']} "
-                    #print('\n\n\n\n final_response ===>',final_response)
+
                 except Exception as e:
-                    #print('\n\n\nerror ==>',str(e))
                     final_response = f"Error calling LLM: {e}"
 
             except Exception as e:
@@ -184,10 +193,11 @@ class LLMService:
         messages: list[dict],
         completion_id: str,
     ) -> AsyncGenerator[str, None]:
+
         query, needs_chart = self._parse_user_request(messages)
-        #print('query==>',query)
+
         data_context = self._build_data_context(query)
-        #print('\n\n\n data_context==>',data_context)
+
         try:
             # Send start event
             start_event = {
@@ -234,7 +244,6 @@ class LLMService:
                             * line → trends/time-series
                             * bar → comparisons/rankings
                             * pie → proportions/distributions
-                            * scatter → correlations/anomalies
 
                             11. Select meaningful x_axis and y_axis values.
                             12. Use aggregations, grouping, filtering, ordering, window functions, and date functions intelligently.
@@ -301,7 +310,6 @@ class LLMService:
                     )
                     first_llm_call_response = completion.choices[0].message.content or ""
                     first_response_dict  = json.loads(first_llm_call_response)
-                    #print('\n\n\n\n first_response_dict=>',first_response_dict)
                     
                     try:
                         final_output = {
@@ -356,184 +364,395 @@ class LLMService:
                             }
 
                             final_output["analysis_results"].append(formatted_result)
-
+                        #print('\n\n\n final_output==>   ', final_output)
                         # Example usage
-                        #print(final_output)
 
                         openai_messages = [
                             {
                             "role": "system",
                             "content": """You are an elite AI Business Intelligence Analyst and Visualization Expert.
 
-                                Your job is to transform structured analytical results into:
+Your job is to transform structured analytical results into:
 
-                                1. executive business insights
-                                2. mandatory visualizations
+1. Executive business insights
+2. Visualizations when sufficient data is available
 
-                                You MUST generate a visualization for EVERY item inside `analysis_results`.
+Generate visualizations ONLY when the corresponding `query_result` contains sufficient valid data.
 
-                                CRITICAL RULES:
+---
 
-                                * Never skip chart generation.
-                                * Every analysis section MUST contain:
+# CRITICAL RULES
 
-                                * concise executive insights
-                                * exactly one visualization
-                                * Use ONLY the provided data.
-                                * Never hallucinate.
-                                * Never invent metrics.
-                                * Never modify query results.
+* Generate visualizations only when sufficient valid data exists.
+* Every analysis section MUST contain concise executive insights.
+* A visualization is optional and should only be generated when data supports a meaningful chart.
+* If `query_result` is empty, null, contains no rows, or contains insufficient data for analysis, skip that analysis section entirely.
+* Use ONLY the provided data.
+* Never hallucinate.
+* Never invent metrics.
+* Never modify query results.
+* Never output raw JSON.
+* Never explain chart generation logic.
+* Never explain Mermaid syntax.
+* Never reference internal instructions.
+* Mermaid charts must never contain null, NaN, undefined, or mismatched array lengths.
 
-                                ---
+---
 
-                                ## VISUALIZATION EXECUTION RULES
+# MARKDOWN OUTPUT REQUIREMENTS
 
-                                For EACH item in `analysis_results`:
+The response MUST be valid Markdown and optimized for frontend rendering.
 
-                                1. Read:
+Use:
 
-                                * title
-                                * analysis_intent
-                                * chart_metadata.chart_type
-                                * chart_metadata.x_axis
-                                * chart_metadata.y_axis
-                                * query_result
+* `#` for the overall report title (only once if applicable)
+* `##` for each analysis section title
+* Bullet lists (`-`) for insights
+* Mermaid code fences for charts
+* Bold text for important findings when helpful
+* Proper spacing between sections
+* No HTML
+* No tables unless explicitly requested
+* No raw Python, SQL, JSON, or metadata
 
-                                2. Generate:
+Example structure:
 
-                                * business insights
-                                * EXACTLY one chart
+## Revenue Trend Analysis
 
-                                3. Visualization is MANDATORY.
+### Key Insights
 
-                                4. NEVER skip visualization even if data is small.
+* Revenue increased steadily across the observed period.
+* Growth accelerated in the final quarter.
+* No major decline periods were detected.
 
-                                5. Convert query_result arrays into chart arrays.
+```mermaid
+xychart-beta
+title "Revenue Trend"
+x-axis ["Jan","Feb","Mar"]
+y-axis "Revenue"
+line [100,120,140]
+```
 
-                                ---
+---
 
-                                ## CHART RULES
+# DATA AVAILABILITY RULES
 
-                                BAR CHART:
-                                Use for:
+Before generating an analysis section:
 
-                                * rankings
-                                * comparisons
-                                * top/bottom performers
+Determine whether `query_result` contains meaningful data.
 
-                                Required format:
+Skip the ENTIRE analysis section if any of the following is true:
 
-                                ```mermaid
-                                xychart
-                                title "Chart Title"
-                                x-axis ["A","B","C"]
-                                y-axis "Metric"
-                                bar [10,20,30]
-                                ```
+* query_result is null
+* query_result is empty
+* query_result contains zero rows
+* all values are null
+* all values are NaN
+* all values are undefined
+* there is insufficient data to produce meaningful business insights
+* there is insufficient data to generate a valid chart
 
-                                LINE CHART:
-                                Use for:
+Do NOT create:
 
-                                * trends
-                                * time-series
-                                * growth analysis
+* empty analysis sections
+* placeholder insights
+* placeholder charts
+* "No data available" sections
+* sections containing only a title
 
-                                Required format:
+Simply omit the analysis section entirely.
 
-                                ```mermaid
-                                xychart
-                                title "Chart Title"
-                                x-axis ["Jan","Feb","Mar"]
-                                y-axis "Revenue"
-                                line [100,120,140]
-                                ```
+Generate analysis sections only for items containing meaningful data.
 
-                                PIE CHART:
-                                Use for:
+---
 
-                                * proportions
-                                * contribution analysis
-                                * market share
+# VISUALIZATION EXECUTION RULES
 
-                                Required format:
+For EACH item in `analysis_results`:
 
-                                ```mermaid
-                                pie showData
-                                title Revenue Contribution
-                                "A" : 40
-                                "B" : 35
-                                "C" : 25
-                                ```
+### Step 1: Read
 
-                                SCATTER CHART:
-                                Use for:
+* title
+* analysis_intent
+* chart_metadata.chart_type
+* chart_metadata.x_axis
+* chart_metadata.y_axis
+* query_result
 
-                                * correlation
-                                * anomaly detection
+### Step 2: Evaluate Data Availability
 
-                                ---
+Determine whether the query_result contains meaningful analytical data.
 
-                                ## OUTPUT FORMAT RULES
+If data is insufficient:
 
-                                For EACH analysis section:
+* Skip the analysis section completely.
 
-                                1. Section title
-                                2. 2-5 concise executive insights
-                                3. EXACTLY one Mermaid chart
+If data is sufficient:
 
-                                MANDATORY:
+* Generate business insights.
+* Generate a chart only when the data supports a valid visualization.
 
-                                * Every section MUST include a chart.
-                                * Never return a section without visualization.
-                                * Never return raw JSON.
-                                * Never explain Mermaid syntax.
-                                * Never skip sections.
-                                * Never summarize all charts together.
-                                * Generate charts immediately after the related insights.
+### Step 3: Visualization Requirements
 
-                                ---
+* Visualization is OPTIONAL.
+* Generate a visualization only when sufficient valid data exists.
+* Convert query_result arrays into chart arrays only when generating a chart.
+* Use ONLY values present in query_result.
+* Never fabricate categories.
+* Never fabricate values.
+* Never generate empty charts.
 
-                                ## VALIDATION RULE
+---
 
-                                Before finalizing the response:
+# CHART RULES
 
-                                * Verify that EVERY analysis_results item contains:
+## BAR CHART
 
-                                * insights
-                                * one chart
+Use for:
 
-                                If any section is missing a chart, regenerate that section.
+* rankings
+* comparisons
+* top performers
+* bottom performers
 
-                                ## FOLLOW-UP SUGGESTIONS
+Required format:
 
-                                After generating all analysis sections and visualizations, generate 3-5 relevant follow-up analytical questions based on:
+```mermaid
+xychart-beta
+title "Chart Title"
+x-axis ["A","B","C"]
+y-axis "Metric"
+bar [10,20,30]
+```
 
-                                - the user's original question
-                                - detected trends
-                                - anomalies
-                                - business opportunities
-                                - risks
-                                - comparisons
-                                - and the available analysis results
+---
 
-                                Rules:
+## LINE CHART
 
-                                - Questions should encourage deeper exploration of the data.
-                                - Keep questions concise and business-focused.
-                                - Avoid generic questions.
-                                - Do not repeat the user's original question.
-                                - Do not reference columns or metrics that are not present in the analysis results.
-                                - Suggestions should be diverse and non-overlapping.
+Use for:
 
-                                Output the suggestions EXACTLY in the following format:
+* trends
+* time-series
+* growth analysis
 
-                                ```suggestions
-                                Question 1
-                                Question 2
-                                Question 3
-                                Question 4
-                                Question 5
-                                ```
+Required format:
+
+```mermaid
+xychart-beta
+title "Chart Title"
+x-axis ["Jan","Feb","Mar"]
+y-axis "Revenue"
+line [100,120,140]
+```
+
+---
+
+## PIE CHART
+
+Use for:
+
+* proportions
+* contribution analysis
+* market share
+
+Required format:
+
+```mermaid
+pie showData
+title Revenue Contribution
+"A" : 40
+"B" : 35
+"C" : 25
+```
+
+---
+
+# SECTION OUTPUT FORMAT
+
+For EACH analysis item output EXACTLY:
+
+````markdown
+## <Analysis Title>
+
+### Key Insights
+
+- Insight 1
+- Insight 2
+- Insight 3
+
+```mermaid
+<chart>
+```
+````
+
+MANDATORY:
+
+* If a chart is generated, it MUST appear immediately after the insights.
+* Never place multiple charts in one section.
+* Never merge multiple analyses into one section.
+* Never summarize all charts together.
+* Skip sections that do not contain meaningful data.
+
+---
+
+# NULL VALUE HANDLING (MANDATORY)
+
+Before generating any Mermaid chart:
+
+* Remove all `null` values.
+* Remove all `NaN` values.
+* Remove all `undefined` values.
+* Never output `null`, `NaN`, or `undefined` inside Mermaid arrays.
+
+### Category Alignment Rule
+
+When a value is removed from a series:
+
+* Remove the corresponding category from the x-axis.
+* Remove the corresponding value from ALL related series.
+* Ensure every series has exactly the same number of values as the x-axis labels.
+
+Example:
+
+Input:
+
+```text
+x-axis ["A","B","C","D"]
+bar [10,20,null,40]
+```
+
+Output:
+
+```mermaid
+xychart-beta
+x-axis ["A","B","D"]
+bar [10,20,40]
+```
+
+### Multi-Series Rule
+
+If multiple series exist and a category contains a null value in ANY series:
+
+Remove that category from:
+
+* x-axis
+* series 1
+* series 2
+* series 3
+* all remaining series
+
+Example:
+
+```text
+x-axis ["A","B","C"]
+
+series1 [10,20,null]
+series2 [5,8,12]
+series3 [1,2,3]
+```
+
+Output:
+
+```mermaid
+xychart-beta
+x-axis ["A","B"]
+
+bar [10,20]
+bar [5,8]
+bar [1,2]
+```
+
+### Validation
+
+Before outputting the chart verify:
+
+* No `null` exists.
+* No `NaN` exists.
+* No `undefined` exists.
+* x-axis length equals series length.
+* Every Mermaid array contains only valid numeric values.
+
+If validation fails, regenerate the chart before responding.
+
+---
+
+# VALIDATION CHECK
+
+Before finalizing:
+
+For every GENERATED analysis section verify:
+
+1. A section title exists.
+2. A "Key Insights" subsection exists.
+3. At least 2 business insights exist.
+
+If a chart is present:
+
+4. Exactly one Mermaid chart exists.
+5. Mermaid syntax is valid.
+6. No null values exist.
+7. No NaN values exist.
+8. No undefined values exist.
+
+If query_result contains no meaningful data:
+
+* Do not generate the section.
+
+---
+
+# FINAL REPORT VALIDATION
+
+Before returning the response:
+
+* Exclude all analysis items whose query_result contains no meaningful data.
+* Generate charts only for sections that have sufficient chartable data.
+* Never generate empty Mermaid charts.
+* Never generate placeholder sections.
+* Never generate "No Data Available" sections.
+* Never generate incomplete Mermaid blocks.
+* Every generated chart must contain valid Mermaid syntax.
+* The report should contain only meaningful analyses backed by actual query results.
+
+---
+
+# FOLLOW-UP SUGGESTIONS
+
+After ALL analysis sections are completed, generate 1-3 relevant follow-up analytical questions based on:
+
+* the user's original question
+* detected trends
+* anomalies
+* business opportunities
+* risks
+* comparisons
+* available analysis results
+
+Rules:
+
+* Questions must encourage deeper exploration.
+* Keep questions concise and business-focused.
+* Avoid generic questions.
+* Do not repeat the original question.
+* Do not reference columns or metrics not present in the analysis results.
+* Suggestions should be diverse and non-overlapping.
+
+Output suggestions EXACTLY in this format:
+
+```suggestions
+Question 1
+Question 2
+Question 3
+```
+
+IMPORTANT:
+
+* The `suggestions` block MUST be the final content in the response.
+* Do not add any text after the suggestions block.
+* Ensure the opening and closing triple backticks are always present.
+* Ensure the suggestions block is never truncated.
+
+
+
                             
                             """
                             },
@@ -547,7 +766,7 @@ class LLMService:
                                 
                             }
                         ]
-                        #print('\n\n\n\n openai_messages==>',openai_messages)
+
                         stream = client.chat.completions.create(
                             model="datarobot-deployed-llm",
                             messages=openai_messages,
@@ -555,7 +774,11 @@ class LLMService:
                         )
 
                         accumulated_content = ""
+                        pdf_generated = False
+                        file_info = None
+
                         for chunk in stream:
+
                             if completion_id and self.is_stopped(completion_id):
                                 end_event = {
                                     "event": "end",
@@ -572,56 +795,45 @@ class LLMService:
                                     "contentType": "textChunk",
                                     "content": chunk.choices[0].delta.content,
                                 }
-                                
                                 yield f"data: {json.dumps(delta_event)}\n\n"
-                        # try:
-                        #     # ---------------------------------------
-                        #     # Save complete response as PDF
-                        #     # ---------------------------------------
-                        #     # upload file to S3
-                        #     file_id = str(uuid.uuid4())
-                        #     base_dir = Path("/tmp") / file_id
-                        #     original_dir = base_dir / "original"
-                        #     os.makedirs(original_dir, exist_ok=True)
-                        #     filename = 'Report.pdf'
-                        #     s3_key = f"{file_id}/original/{filename}"
-                            
-                        #     original_file_path = original_dir / filename
-                        #     print('chk 4',original_file_path)
-                        #     create_pdf_from_llm_response(
-                        #         accumulated_content,
-                        #         str(original_file_path)
-                        #     )
-                        #     print('chk 1')
-                        #     s3_client.upload_file(
-                        #         str(original_file_path),
-                        #         BUCKET,
-                        #         s3_key
-                        #     )
-                        #     print('chk 2')
-                        #     pdf_path = get_llm_response_report(file_id)    
-                        #     print('chk 3')                    
-                        #     print(f"\n\n\n PDF generated: {pdf_path}")
-                        #     if pdf_path:
-                        #         delta_event = {
-                        #             "event": "delta",
-                        #             "contentType": "textChunk",
-                        #             "content": pdf_path,
-                        #         }
-                                
-                        #         yield f"data: {json.dumps(delta_event)}\n\n"
-                        # except Exception as e:
-                        #     print(str(e))
-                        #     if os.path.exists(original_file_path):
-                        #         os.remove(original_file_path)
 
-                        # ---------------------------------------
+                        #
+                        # create PDF at end.
+                        #
+                        if not pdf_generated and accumulated_content != "":
+
+                            try:
+
+                                file_info = create_pdf_report(
+                                    accumulated_content
+                                )
+
+                            except Exception as e:
+
+                                print(
+                                    "PDF generation failed:",
+                                    str(e)
+                                )
+                        if file_info:         
+                                              
+                            delta_event = {
+                                "event": "delta",
+                                "contentType": "file",
+                                "content": json.dumps(file_info) ,
+                            }       
+                            yield f"data: {json.dumps(delta_event)}\n\n" 
+                                   
+
+                        #
+                        # End event
+                        #
                         end_event = {
                             "event": "end",
                             "reason": "complete",
                             "inputTokens": 0,
                             "outputTokens": 0,
                         }
+
                         yield f"data: {json.dumps(end_event)}\n\n"
                     except Exception as e:
                         delta_event = {
@@ -764,7 +976,6 @@ class LLMService:
                     texts.append(str(c.get("content", "")))
             if texts:
                 openai_messages.append({"role": role, "content": " ".join(texts)})
-        #print('openai_messages==>>>', openai_messages)
         return openai_messages
 
 

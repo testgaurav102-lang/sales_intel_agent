@@ -9,15 +9,7 @@ from typing import Optional
 import boto3
 from botocore.exceptions import ClientError
 
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer
-)
-from reportlab.lib.styles import getSampleStyleSheet
-
-from svglib.svglib import svg2rlg
-
+from reportlab.lib import utils
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
@@ -26,12 +18,61 @@ from reportlab.platypus import (
     PageBreak
 )
 from reportlab.lib.styles import getSampleStyleSheet
-
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
 
 from app.config import settings
-#from app.services.aws_service import s3_client, BUCKET
+from app.services.aws_service import s3_client, BUCKET
 
 from pathlib import Path
+
+styles = getSampleStyleSheet()
+
+cover_style = ParagraphStyle(
+    "CoverTitle",
+    parent=styles["Title"],
+    alignment=TA_CENTER,
+    fontSize=28,
+    leading=34
+)
+
+heading1_style = ParagraphStyle(
+    "Heading1Custom",
+    parent=styles["Heading1"],
+    spaceBefore=12,
+    spaceAfter=8
+)
+
+heading2_style = ParagraphStyle(
+    "Heading2Custom",
+    parent=styles["Heading2"],
+    spaceBefore=10,
+    spaceAfter=6
+)
+
+heading3_style = ParagraphStyle(
+    "Heading3Custom",
+    parent=styles["Heading3"],
+    spaceBefore=8,
+    spaceAfter=4
+)
+
+body_style = ParagraphStyle(
+    "BodyCustom",
+    parent=styles["BodyText"],
+    leftIndent=0,
+    rightIndent=0,
+    firstLineIndent=0,
+    spaceAfter=4
+)
+
+bullet_style = ParagraphStyle(
+    "BulletCustom",
+    parent=body_style,
+    leftIndent=20,
+    bulletIndent=10
+)
 
 INDEX_FILE = os.path.join(settings.upload_dir, ".file_index.json")
 
@@ -168,10 +209,11 @@ class FileStorageService:
         }
 
 
-def render_mermaid_to_svg(mermaid_code: str):
+def render_mermaid_to_png(mermaid_code: str):
     """
-    Render Mermaid code to SVG using Mermaid CLI.
-    Returns (svg_path, mmd_path)
+    Render Mermaid diagram to PNG using Mermaid CLI.
+    Returns:
+        (png_file, mmd_file)
     """
 
     with tempfile.NamedTemporaryFile(
@@ -180,16 +222,25 @@ def render_mermaid_to_svg(mermaid_code: str):
         delete=False,
         encoding="utf-8"
     ) as f:
+
         f.write(mermaid_code.strip())
+
         mmd_file = f.name
 
-    svg_file = mmd_file.replace(".mmd", ".svg")
+    png_file = mmd_file.replace(".mmd", ".png")
 
+    BASE_DIR = Path(__file__).resolve().parent
+
+    PUPPETEER_CONFIG = str(
+        BASE_DIR / "puppeteer-config.json"
+    )
+    
     result = subprocess.run(
         [
             "mmdc",
+            "-p", PUPPETEER_CONFIG,
             "-i", mmd_file,
-            "-o", svg_file,
+            "-o", png_file,
             "-b", "white"
         ],
         capture_output=True,
@@ -197,98 +248,54 @@ def render_mermaid_to_svg(mermaid_code: str):
     )
 
     if result.returncode != 0:
+
         raise RuntimeError(
             f"Mermaid rendering failed:\n{result.stderr}"
         )
 
-    return svg_file, mmd_file
+    if not os.path.exists(png_file):
+
+        raise RuntimeError(
+            "PNG file was not generated."
+        )
+
+    return png_file, mmd_file
 
 
-def create_pdf_from_llm_response(
-    content: str,
-    output_pdf: str
-):
-    doc = SimpleDocTemplate(output_pdf)
+def fit_image(path, max_width, max_height=450):
+    """
+    Scale image to fit within PDF page while preserving aspect ratio.
+    """
 
-    styles = getSampleStyleSheet()
+    img = utils.ImageReader(path)
+    orig_width, orig_height = img.getSize()
 
-    elements = []
+    width_ratio = max_width / orig_width
+    height_ratio = max_height / orig_height
 
-    parts = re.split(
-        r"```mermaid\s*(.*?)```",
-        content,
-        flags=re.DOTALL
+    ratio = min(width_ratio, height_ratio, 1.0)
+
+    new_width = orig_width * ratio
+    new_height = orig_height * ratio
+
+    return Image(
+        path,
+        width=new_width,
+        height=new_height
     )
 
-    for idx, part in enumerate(parts):
 
-        # Normal text block
-        if idx % 2 == 0:
+def markdown_to_reportlab(text: str) -> str:
+    text = text.replace("&", "&amp;")
 
-            text = part.strip()
+    # **bold**
+    text = re.sub(
+        r"\*\*(.*?)\*\*",
+        r"<b>\1</b>",
+        text
+    )
 
-            if text:
-
-                for line in text.split("\n"):
-
-                    if line.strip():
-
-                        elements.append(
-                            Paragraph(
-                                line.replace("&", "&amp;"),
-                                styles["BodyText"]
-                            )
-                        )
-
-                elements.append(
-                    Spacer(1, 10)
-                )
-
-        # Mermaid block
-        else:
-
-            svg_file = None
-            mmd_file = None
-
-            try:
-
-                svg_file, mmd_file = render_mermaid_to_svg(part)
-
-                drawing = svg2rlg(svg_file)
-
-                elements.append(drawing)
-
-                elements.append(
-                    Spacer(1, 15)
-                )
-
-            except Exception as e:
-
-                elements.append(
-                    Paragraph(
-                        f"<b>Failed to render Mermaid diagram:</b><br/>{str(e)}",
-                        styles["BodyText"]
-                    )
-                )
-
-                elements.append(
-                    Spacer(1, 10)
-                )
-
-            finally:
-
-                for file_path in [svg_file, mmd_file]:
-
-                    if (
-                        file_path
-                        and os.path.exists(file_path)
-                    ):
-                        try:
-                            os.remove(file_path)
-                        except Exception:
-                            pass
-
-    doc.build(elements)
+    return text
 
     
 def get_llm_response_report(file_id: str):
@@ -298,7 +305,7 @@ def get_llm_response_report(file_id: str):
         Bucket=BUCKET,
         Prefix=prefix
     )
-    print('chk 5')
+
     objects = response.get("Contents", [])
 
     if not objects:
@@ -307,7 +314,7 @@ def get_llm_response_report(file_id: str):
     # There will always be only one original file
     s3_key = objects[0]["Key"]
     file_name = s3_key.split("/")[-1]
-    print('chk 6')
+
     # ---------------------------------------------------------
     # 2️⃣ FETCH FILE METADATA
     # ---------------------------------------------------------
@@ -354,5 +361,258 @@ def get_llm_response_report(file_id: str):
         print(str(e))
         return None
 
+
+def create_pdf_report(content: str):
+    try:        
+        file_id = str(uuid.uuid4())
+        base_dir = Path("/tmp") / file_id
+        original_dir = base_dir / "original"
+        os.makedirs(original_dir, exist_ok=True)
+        filename = 'Analysis Report.pdf'
+        s3_key = f"{file_id}/original/{filename}"
+        
+        original_file_path = original_dir / filename
+        doc = SimpleDocTemplate(
+            str(original_file_path),
+            leftMargin=40,
+            rightMargin=40,
+            topMargin=40,
+            bottomMargin=40
+        )
+
+        is_first_analysis_section = True
+
+        elements = []
+
+        #
+        # Extract report title (# Heading)
+        #
+        title_match = re.search(
+            r"^\s*#\s+(.*?)\s*$",
+            content,
+            flags=re.MULTILINE
+        )
+
+        report_title = (
+            title_match.group(1).strip()
+            if title_match
+            else "Analysis Report"
+        )
+
+        #
+        # Remove title from content
+        #
+        content = re.sub(
+            r"^\s*#\s+.*?$",
+            "",
+            content,
+            count=1,
+            flags=re.MULTILINE
+        )
+
+        #
+        # Remove suggestions block
+        #
+        content = re.sub(
+            r"```suggestions\s*.*?```",
+            "",
+            content,
+            flags=re.DOTALL | re.IGNORECASE
+        )
+
+        #
+        # Cover page
+        #
+        elements.append(
+            Spacer(
+                1,
+                doc.height / 2 - 40
+            )
+        )
+
+        elements.append(
+            Paragraph(
+                report_title,
+                cover_style
+            )
+        )
+
+        elements.append(PageBreak())
+
+        #
+        # Split content by Mermaid blocks
+        #
+        parts = re.split(
+            r"```mermaid\s*(.*?)```",
+            content,
+            flags=re.DOTALL | re.IGNORECASE
+        )
+
+        for idx, part in enumerate(parts):
+
+            #
+            # TEXT BLOCK
+            #
+            if idx % 2 == 0:
+
+                text = part.strip()
+
+                if text:
+
+                    for line in text.split("\n"):
+
+                        line = line.strip()
+
+                        if not line:
+                            continue
+
+                        line = markdown_to_reportlab(line)
+
+                        #
+                        # H1 already rendered on cover page
+                        #
+                        if line.startswith("# "):
+                            continue
+
+                        #
+                        # H2 Analysis Section
+                        #
+                        elif line.startswith("## "):
+
+                            if not is_first_analysis_section:
+                                elements.append(PageBreak())
+
+                            is_first_analysis_section = False
+
+                            elements.append(
+                                Paragraph(
+                                    line[3:],
+                                    heading2_style
+                                )
+                            )
+
+                            elements.append(
+                                Spacer(1, 10)
+                            )
+
+                        #
+                        # H3
+                        #
+                        elif line.startswith("### "):
+
+                            elements.append(
+                                Paragraph(
+                                    line[4:],
+                                    heading3_style
+                                )
+                            )
+
+                        #
+                        # Bullet
+                        #
+                        elif line.startswith("- "):
+
+                            elements.append(
+                                Paragraph(
+                                    line[2:],
+                                    bullet_style,
+                                    bulletText="•"
+                                )
+                            )
+
+                        #
+                        # Normal text
+                        #
+                        else:
+
+                            elements.append(
+                                Paragraph(
+                                    line,
+                                    body_style
+                                )
+                            )
+
+                    elements.append(
+                        Spacer(1, 10)
+                    )
+
+            #
+            # MERMAID BLOCK
+            #
+            else:
+
+                png_file = None
+                mmd_file = None
+
+                try:
+
+                    png_file, mmd_file = render_mermaid_to_png(part)
+
+                    img = fit_image(
+                        png_file,
+                        max_width=doc.width - 20,
+                        max_height=350
+                    )
+
+                    img.hAlign = "CENTER"
+
+                    elements.append(img)
+
+                    elements.append(
+                        Spacer(1, 15)
+                    )
+
+                except Exception as e:
+
+                    print(
+                        "Mermaid render error:",
+                        str(e)
+                    )
+
+                    elements.append(
+                        Paragraph(
+                            f"<b>Failed to render Mermaid diagram:</b><br/>{str(e)}",
+                            body_style
+                        )
+                    )
+
+                    elements.append(
+                        Spacer(1, 10)
+                    )
+
+                finally:
+
+                    for file_path in [png_file, mmd_file]:
+
+                        if (
+                            file_path
+                            and os.path.exists(file_path)
+                        ):
+                            try:
+                                # Uncomment after testing
+                                #os.remove(file_path)
+                                pass
+
+                            except Exception:
+                                pass
+
+        doc.build(elements)
+        s3_client.upload_file(
+            str(original_file_path),
+            BUCKET,
+            s3_key
+        )
+        pdf_path = get_llm_response_report(file_id)                   
+        #print(f"\n\n\n PDF generated: {pdf_path}")
+        if pdf_path:
+            return {
+                    "fileId": file_id,
+                    "fileName": 'Analysis Report.pdf',
+                    "sizeInBytes": os.path.getsize(str(original_file_path)),
+                }
+    except Exception as e:
+        print('Error at report gen: ',str(e))
+        if os.path.exists(original_file_path):
+            os.remove(original_file_path)
 
 file_storage = FileStorageService()

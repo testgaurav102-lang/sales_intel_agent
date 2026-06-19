@@ -40,7 +40,43 @@ class DataLoader:
         if ext == ".csv":
             df = pd.read_csv(file_path)
         elif ext in (".xls", ".xlsx"):
-            df = pd.read_excel(file_path, engine="openpyxl" if ext == ".xlsx" else "xlrd")
+            df = pd.read_excel(
+                file_path,
+                engine="openpyxl" if ext == ".xlsx" else "xlrd"
+            )
+
+        DATE_THRESHOLD = 0.8  # 80% of non-null values must be valid dates
+
+        for col in df.columns:
+
+            # Handle Excel datetime columns
+            if pd.api.types.is_datetime64_any_dtype(df[col]):
+                df[col] = df[col].dt.strftime("%Y-%m-%d")
+                continue
+
+            # Skip numeric columns
+            if pd.api.types.is_numeric_dtype(df[col]):
+                continue
+
+            try:
+                parsed = pd.to_datetime(
+                    df[col],
+                    errors="coerce",
+                    format="mixed"  # Pandas 2.x
+                )
+
+                non_null_count = df[col].notna().sum()
+                valid_date_count = parsed.notna().sum()
+
+                if (
+                    non_null_count > 0 and
+                    valid_date_count / non_null_count >= DATE_THRESHOLD
+                ):
+                    df[col] = parsed.dt.strftime("%Y-%m-%d")
+
+            except Exception as e:
+                print(str(e))
+                pass
 
         if df is None or df.empty:
             raise ValueError("No data found in file")
