@@ -1,6 +1,7 @@
 import uuid
 import json
 import os
+import time
 from typing import AsyncGenerator
 
 from openai import OpenAI
@@ -12,6 +13,7 @@ from app.utils.sql_generator import generate_sql_from_query
 from app.utils.chart_generator import ChartGenerator
 from app.services.file_storage import file_storage, create_pdf_report
 from app.services.aws_service import s3_client, BUCKET
+from concurrent.futures import ThreadPoolExecutor
 
 
 SYSTEM_PROMPT = """You are a data analysis assistant.
@@ -788,8 +790,10 @@ IMPORTANT:
                                 }
                                 yield f"data: {json.dumps(end_event)}\n\n"
                                 return
+
                             if chunk.choices and chunk.choices[0].delta.content:
                                 accumulated_content += chunk.choices[0].delta.content
+
                                 delta_event = {
                                     "event": "delta",
                                     "contentType": "textChunk",
@@ -798,31 +802,70 @@ IMPORTANT:
                                 yield f"data: {json.dumps(delta_event)}\n\n"
 
                         #
-                        # create PDF at end.
+                        # Create PDF at end
                         #
-                        if not pdf_generated and accumulated_content != "":
+                        if not pdf_generated and accumulated_content:
+
+                            start_event = {
+                                "event": "activityDelta",
+                                "contentType": "activityChunk",
+                                "content": "Generating analysis report...",
+                            }
+                            yield f"data: {json.dumps(start_event)}\n\n"
 
                             try:
+                                with ThreadPoolExecutor(max_workers=1) as executor:
 
-                                file_info = create_pdf_report(
-                                    accumulated_content
-                                )
+                                    future = executor.submit(
+                                        create_pdf_report,
+                                        accumulated_content
+                                    )
+
+                                    progress_messages = [
+                                        "Formatting report...",
+                                        "Rendering charts and tables...",
+                                        "Preparing PDF document...",
+                                        "Uploading report...",
+                                    ]
+
+                                    idx = 0
+
+                                    while not future.done():
+
+                                        if completion_id and self.is_stopped(completion_id):
+                                            return
+
+                                        activity_event = {
+                                            "event": "activityDelta",
+                                            "contentType": "activityChunk",
+                                            "content": progress_messages[
+                                                min(idx, len(progress_messages) - 1)
+                                            ],
+                                        }
+
+                                        yield f"data: {json.dumps(activity_event)}\n\n"
+
+                                        idx += 1
+                                        time.sleep(1)
+
+                                    file_info = future.result()
+                                    pdf_generated = True
 
                             except Exception as e:
+                                print("PDF generation failed:", str(e))
 
-                                print(
-                                    "PDF generation failed:",
-                                    str(e)
-                                )
-                        if file_info:         
-                                              
-                            delta_event = {
+                        #
+                        # Send generated file
+                        #
+                        if file_info:
+
+                            file_event = {
                                 "event": "delta",
                                 "contentType": "file",
-                                "content": json.dumps(file_info) ,
-                            }       
-                            yield f"data: {json.dumps(delta_event)}\n\n" 
-                                   
+                                "content": json.dumps(file_info),
+                            }
+
+                            yield f"data: {json.dumps(file_event)}\n\n"
 
                         #
                         # End event

@@ -31,7 +31,7 @@ env
 .DS_Store
 
 # Project specific
-.env
+
 .env.example
 .git
 .gitignore
